@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>House Call — Curling</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a1220; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="House Call curling: aim with the mouse, hold to charge power, release to throw, sweep to carry the stone"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* House Call — a complete top-down curling game.
+   You (red) vs the house skip (yellow): 4 ends, 6 stones a side per end,
+   hammer to the team that did not score, closest stone scores. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+const W = 1280, H = 800;
+
+/* ---- sheet geometry (logical px) ---- */
+const SHEET = { x0: 34, x1: 1246, y0: 168, y1: 618 };
+const CY = (SHEET.y0 + SHEET.y1) / 2;            // centre line
+const HOUSE = { x: 1042, y: CY, r: [148, 99, 54, 20] };
+const HACK = { x: 168, y: CY };
+const HOG_FAR = 856, BACK = 1192, TEE = HOUSE.x;
+const STONE_R = 16;
+const FRICTION = 92;                              // px/s^2 on unswept ice
+const TEAMS = [
+  { name: 'YOU',    stone: '#d92b2b', dark: '#8f1414', light: '#ff7a6b' },
+  { name: 'YELLOW', stone: '#f2b705', dark: '#9a7200', light: '#ffd94d' },
+];
+const STONES_PER_END = 6, ENDS = 4;
+
+/* ---- state ---- */
+let state = 'title';        // title | aim | charge | sliding | cpu | endScore | gameOver
+let stones = [];            // {x,y,vx,vy,team,spin,moving,gone}
+let sweepMarks = [];        // {x,y,a} brushed-ice streaks, kept for the end
+let end = 1, hammer = 0, thrown = [0, 0], score = [0, 0], endScores = [];
+let turn = 1;               // team to throw (hammer throws last, so other team opens)
+let aimAngle = 0, curlDir = 1, power = 0, powerDir = 1;
+let active = null;          // stone currently sliding
+let sweeping = false, brushPhase = 0, cpuTimer = 0, message = '', msgTimer = 0;
+let lastEndResult = null, paused = false, muted = false, demo = null;
+let mouse = { x: HOUSE.x, y: CY, down: false };
+
+function say(t) { statusEl.textContent = t; }
+function banner(t, secs) { message = t; msgTimer = secs || 2.6; say(t); }
+
+function resetMatch() {
+  end = 1; hammer = 0; score = [0, 0]; endScores = [];
+  startEnd();
+}
+function startEnd() {
+  stones = []; sweepMarks = []; thrown = [0, 0]; active = null;
+  turn = 1 - hammer;                       // non-hammer throws first
+  power = 0; curlDir = 1;
+  state = turn === 0 ? 'aim' : 'cpu'; cpuTimer = 1.1;
+  banner('End ' + end + ' of ' + ENDS + ' — ' + TEAMS[hammer].name + ' has the hammer', 3);
+}
+function stonesLeft(t) { return STONES_PER_END - thrown[t]; }
+function liveStones() { return stones.filter(s => !s.gone); }
+function distToButton(s) { return Math.hypot(s.x - HOUSE.x, s.y - HOUSE.y); }
+
+/* ---- throwing ---- */
+function throwStone(team, angle, pwr, curl) {
+  const speed = 235 + pwr * 345;           // draw weight sits near pwr 0.46
+  const s = {
+    x: HACK.x, y: HACK.y,
+    vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+    team, spin: curl, moving: true, gone: false, hitSomething: false, crossedHog: false,
+  };
+  stones.push(s); thrown[team]++; active = s; state = 'sliding';
+  clack(0.25);
+  return s;
+}
+function playerThrow() { throwStone(0, aimAngle, power, curlDir); power = 0; }
+
+/* CPU skip: draw to the button, or take out your shot stone when you sit shot. */
+function cpuThrow() {
+  const mine = liveStones().filter(s => s.team === 1).sort((a, b) => distToButton(a) - distToButton(b));
+  const yours = liveStones().filter(s => s.team === 0).sort((a, b) => distToButton(a) - distToButton(b));
+  let tx = HOUSE.x, ty = HOUSE.y, pwr = 0.46, curl = Math.random() < 0.5 ? 1 : -1;
+  if (yours.length && distToButton(yours[0]) < HOUSE.r[0] &&
+      (!mine.length || distToButton(yours[0]) < distToButton(mine[0])) && Math.random() < 0.75) {
+    tx = yours[0].x; ty = yours[0].y; pwr = 0.78;               // takeout weight
+    banner('Yellow calls the takeout…', 1.6);
+  } else if (mine.length && distToButton(mine[0]) < 60) {
+    ty = CY + (Math.random() < 0.5 ? -95 : 95); pwr = 0.40;      // guard the shot stone
+    banner('Yellow puts up a guard', 1.6);
+  } else {
+    banner('Yellow draws to the house', 1.6);
+  }
+  // aim off for the curl, then add human error
+  const base = Math.atan2(ty - HACK.y, tx - HACK.x);
+  const angle = base - curl * 0.028 + (Math.random() - 0.5) * 0.016;
+  pwr += (Math.random() - 0.5) * 0.055;
+  throwStone(1, angle, Math.max(0.15, Math.min(0.97, pwr)), curl);
+}
+
+/* ---- physics ---- */
+function stepPhysics(dt) {
+  let anyMoving = false;
+  for (const s of stones) {
+    if (s.gone) continue;
+    const v = Math.hypot(s.vx, s.vy);
+    if (v > 0.5) {
+      anyMoving = true;
+      const swept = sweeping && s === active && s.team === 0;
+      const fric = swept ? FRICTION * 0.52 : FRICTION;
+      // curl: lateral bend that grows as the stone slows; sweeping straightens it
+      const bend = s.spin * 30 * Math.max(0, 1 - v / 560) * (swept ? 0.35 : 1);
+      const px = -s.vy / v, py = s.vx / v;
+      s.vx += px * bend * dt; s.vy += py * bend * dt;
+      const nv = Math.max(0, v - fric * dt);
+      const k = v > 0 ? nv / v : 0;
+      s.vx *= k; s.vy *= k;
+      s.x += s.vx * dt; s.y += s.vy * dt;
+      if (s.x > HOG_FAR) s.crossedHog = true;
+      if (swept && v > 40) {
+        brushPhase += dt * 26;
+        sweepMarks.push({ x: s.x + s.vx / v * 30, y: s.y + s.vy / v * 30, a: Math.atan2(s.vy, s.vx) });
+        if (sweepMarks.length > 900) sweepMarks.splice(0, 200);
+      }
+      // out of play: side lines or past the back line
+      if (s.y < SHEET.y0 + 4 || s.y > SHEET.y1 - 4 || s.x > BACK + STONE_R || s.x < SHEET.x0) {
+        s.gone = true; s.vx = s.vy = 0;
+        if (s === active) banner('Out of play!', 1.8);
+      }
+    } else { s.vx = 0; s.vy = 0; }
+  }
+  // stone-on-stone: equal mass, near-elastic
+  const live = liveStones();
+  for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
+    const a = live[i], b = live[j];
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+    if (d > 0 && d < STONE_R * 2) {
+      const nx = dx / d, ny = dy / d, overlap = (STONE_R * 2 - d) / 2;
+      a.x -= nx * overlap; a.y -= ny * overlap;
+      b.x += nx * overlap; b.y += ny * overlap;
+      const rel = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+      if (rel > 0) {
+        const imp = rel * 0.94;
+        a.vx -= imp * nx; a.vy -= imp * ny;
+        b.vx += imp * nx; b.vy += imp * ny;
+        a.hitSomething = b.hitSomething = true;
+        clack(Math.min(1, rel / 260));
+      }
+      anyMoving = true;
+    }
+  }
+  if (state === 'sliding' && !anyMoving) settleThrow();
+}
+
+function settleThrow() {
+  // hog-line rule: a stone that never crossed the far hog line (and hit nothing) is removed
+  if (active && !active.gone && !active.crossedHog && !active.hitSomething) {
+    active.gone = true;
+    banner('Hogged! Stone removed', 2.2);
+  }
+  active = null; sweeping = false;
+  if (thrown[0] >= STONES_PER_END && thrown[1] >= STONES_PER_END) return scoreEnd();
+  turn = 1 - turn;
+  if (turn === 0) { state = 'aim'; banner('Your stone — aim, hold to charge, release', 2.2); }
+  else { state = 'cpu'; cpuTimer = 1.15; }
+}
+
+function scoreEnd() {
+  const inHouse = liveStones()
+    .map(s => ({ s, d: distToButton(s) }))
+    .filter(o => o.d < HOUSE.r[0] + STONE_R)
+    .sort((a, b) => a.d - b.d);
+  let pts = 0, winner = -1;
+  if (inHouse.length) {
+    winner = inHouse[0].s.team;
+    for (const o of inHouse) { if (o.s.team === winner) pts++; else break; }
+  }
+  endScores.push([winner === 0 ? pts : 0, winner === 1 ? pts : 0]);
+  if (winner >= 0) { score[winner] += pts; hammer = 1 - winner; }
+  lastEndResult = { winner, pts };
+  state = 'endScore';
+  banner(winner < 0 ? 'Blank end — hammer stays with ' + TEAMS[hammer].name
+    : TEAMS[winner].name + ' score' + (winner === 0 ? '' : 's') + ' ' + pts + '!', 4);
+}
+function nextAfterEnd() {
+  if (end >= ENDS) { state = 'gameOver'; }
+  else { end++; startEnd(); }
+}
+
+/* ---- sound (tiny WebAudio, no assets) ---- */
+let audio = null;
+function clack(vol) {
+  if (muted || demo) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
+    o.type = 'triangle'; o.frequency.setValueAtTime(1900, t);
+    o.frequency.exponentialRampToValueAtTime(420, t + 0.07);
+    g.gain.setValueAtTime(0.18 * vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    o.connect(g).connect(audio.destination); o.start(t); o.stop(t + 0.1);
+  } catch (e) { /* sound is optional */ }
+}
+
+/* ---- ice texture, painted once ---- */
+const ice = document.createElement('canvas'); ice.width = W; ice.height = H;
+(function paintIce() {
+  const c = ice.getContext('2d');
+  const arena = c.createLinearGradient(0, 0, 0, H);
+  arena.addColorStop(0, '#0d1830'); arena.addColorStop(0.5, '#132544'); arena.addColorStop(1, '#0a1220');
+  c.fillStyle = arena; c.fillRect(0, 0, W, H);
+  // crowd speckle in the stands
+  let seed = 42; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < 2600; i++) {
+    const y = rnd() < 0.5 ? rnd() * 96 : H - rnd() * 96;
+    c.fillStyle = 'hsla(' + (rnd() * 360) + ',45%,' + (28 + rnd() * 40) + '%,0.5)';
+    c.fillRect(rnd() * W, y, 3, 3);
+  }
+  // sheet with soft edge glow
+  c.save();
+  c.shadowColor = 'rgba(140,200,255,0.55)'; c.shadowBlur = 34;
+  const g = c.createLinearGradient(SHEET.x0, SHEET.y0, SHEET.x1, SHEET.y1);
+  g.addColorStop(0, '#eef6fc'); g.addColorStop(0.45, '#dcecf7'); g.addColorStop(1, '#cfe4f3');
+  c.fillStyle = g;
+  c.beginPath(); c.roundRect(SHEET.x0, SHEET.y0, SHEET.x1 - SHEET.x0, SHEET.y1 - SHEET.y0, 14); c.fill();
+  c.restore();
+  // pebbled ice
+  for (let i = 0; i < 5200; i++) {
+    const x = SHEET.x0 + rnd() * (SHEET.x1 - SHEET.x0), y = SHEET.y0 + rnd() * (SHEET.y1 - SHEET.y0);
+    c.fillStyle = rnd() < 0.5 ? 'rgba(255,255,255,0.35)' : 'rgba(120,165,200,0.16)';
+    c.beginPath(); c.arc(x, y, 0.8 + rnd() * 1.5, 0, 7); c.fill();
+  }
+  // faint lengthwise sheen bands
+  for (let i = 0; i < 7; i++) {
+    c.fillStyle = 'rgba(255,255,255,' + (0.05 + rnd() * 0.05) + ')';
+    c.fillRect(SHEET.x0, SHEET.y0 + rnd() * (SHEET.y1 - SHEET.y0), SHEET.x1 - SHEET.x0, 9 + rnd() * 22);
+  }
+  // house rings
+  const ringCols = ['#2b6cb0', '#f4f9fd', '#c53030', '#f4f9fd'];
+  for (let i = 0; i < 4; i++) {
+    const rg = c.createRadialGradient(HOUSE.x - 30, HOUSE.y - 40, 10, HOUSE.x, HOUSE.y, HOUSE.r[i]);
+    rg.addColorStop(0, ringCols[i]); rg.addColorStop(1, ringCols[i]);
+    c.fillStyle = rg;
+    c.beginPath(); c.arc(HOUSE.x, HOUSE.y, HOUSE.r[i], 0, 7); c.fill();
+    c.strokeStyle = 'rgba(20,50,80,0.35)'; c.lineWidth = 1.5; c.stroke();
+  }
+  c.fillStyle = '#1a365d';
+  c.beginPath(); c.arc(HOUSE.x, HOUSE.y, 4, 0, 7); c.fill();
+  // lines: centre, tee, hog, back, hack
+  c.strokeStyle = 'rgba(26,54,93,0.55)'; c.lineWidth = 2;
+  c.beginPath(); c.moveTo(SHEET.x0 + 8, CY); c.lineTo(SHEET.x1 - 8, CY); c.stroke();
+  c.strokeStyle = 'rgba(197,48,48,0.8)'; c.lineWidth = 5;
+  c.beginPath(); c.moveTo(HOG_FAR, SHEET.y0 + 4); c.lineTo(HOG_FAR, SHEET.y1 - 4); c.stroke();
+  c.strokeStyle = 'rgba(26,54,93,0.7)'; c.lineWidth = 3;
+  for (const x of [TEE, BACK]) { c.beginPath(); c.moveTo(x, SHEET.y0 + 4); c.lineTo(x, SHEET.y1 - 4); c.stroke(); }
+  c.fillStyle = '#2d3748';
+  c.fillRect(HACK.x - 26, CY - 30, 9, 24); c.fillRect(HACK.x - 26, CY + 6, 9, 24);
+  // side boards
+  c.fillStyle = '#10233f';
+  c.fillRect(SHEET.x0 - 6, SHEET.y0 - 26, SHEET.x1 - SHEET.x0 + 12, 20);
+  c.fillRect(SHEET.x0 - 6, SHEET.y1 + 6, SHEET.x1 - SHEET.x0 + 12, 20);
+  c.font = '700 13px system-ui, sans-serif'; c.textAlign = 'center';
+  for (let i = 0; i < 6; i++) {
+    const x = 150 + i * 205;
+    c.fillStyle = i % 2 ? '#7fb3e0' : '#e8f2fb';
+    c.fillText(i % 2 ? 'HOUSE CALL' : 'MAKE.FUN CURLING', x, SHEET.y0 - 12);
+    c.fillStyle = i % 2 ? '#e8f2fb' : '#7fb3e0';
+    c.fillText(i % 2 ? 'MAKE.FUN CURLING' : 'HOUSE CALL', x, SHEET.y1 + 21);
+  }
+  c.textAlign = 'left';
+  c.fillStyle = 'rgba(26,54,93,0.65)'; c.font = '700 12px system-ui, sans-serif';
+  c.fillText('HOG LINE', HOG_FAR - 34, SHEET.y0 + 18);
+  c.fillText('BACK LINE', BACK - 40, SHEET.y0 + 18);
+  c.fillText('HACK', HACK.x - 40, CY - 44);
+})();
+
+/* ---- drawing ---- */
+function drawStone(s) {
+  const t = TEAMS[s.team];
+  ctx.save();
+  ctx.fillStyle = 'rgba(15,40,70,0.30)';
+  ctx.beginPath(); ctx.ellipse(s.x + 4, s.y + 6, STONE_R, STONE_R * 0.92, 0, 0, 7); ctx.fill();
+  const g = ctx.createRadialGradient(s.x - 6, s.y - 7, 3, s.x, s.y, STONE_R + 2);
+  g.addColorStop(0, '#fdfdfd'); g.addColorStop(0.55, '#c9d2da'); g.addColorStop(1, '#7e8b96');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(s.x, s.y, STONE_R, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,55,70,0.55)'; ctx.lineWidth = 1.4; ctx.stroke();
+  // granite speckle
+  ctx.fillStyle = 'rgba(70,85,100,0.35)';
+  for (let i = 0; i < 7; i++) {
+    const a = i * 2.4 + s.team, r = 5 + (i % 3) * 4;
+    ctx.beginPath(); ctx.arc(s.x + Math.cos(a) * r, s.y + Math.sin(a) * r, 1.1, 0, 7); ctx.fill();
+  }
+  // coloured band + handle
+  ctx.strokeStyle = t.stone; ctx.lineWidth = 4.5;
+  ctx.beginPath(); ctx.arc(s.x, s.y, STONE_R - 3.5, 0, 7); ctx.stroke();
+  ctx.fillStyle = t.dark;
+  ctx.beginPath(); ctx.arc(s.x, s.y, 6.5, 0, 7); ctx.fill();
+  const ha = (s.spin > 0 ? -0.7 : 0.7) + (s.moving ? 0 : 0);
+  ctx.strokeStyle = t.stone; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(s.x - Math.cos(ha) * 9, s.y - Math.sin(ha) * 9);
+  ctx.quadraticCurveTo(s.x, s.y - 9, s.x + Math.cos(ha) * 9, s.y + Math.sin(ha) * 9);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath(); ctx.ellipse(s.x - 6, s.y - 8, 5, 3, -0.6, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function drawBrush() {
+  if (!sweeping || !active || active.gone) return;
+  const v = Math.hypot(active.vx, active.vy); if (v < 5) return;
+  const ux = active.vx / v, uy = active.vy / v;
+  const sway = Math.sin(brushPhase) * 16;
+  const bx = active.x + ux * 34 - uy * sway, by = active.y + uy * 34 + ux * sway;
+  ctx.save();
+  ctx.translate(bx, by); ctx.rotate(Math.atan2(uy, ux));
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.beginPath(); ctx.ellipse(0, 0, 26, 13, 0, 0, 7); ctx.fill();   // polished patch
+  ctx.fillStyle = '#8a5a2b'; ctx.fillRect(-4, -3, 74, 6);             // handle
+  ctx.fillStyle = '#d92b2b'; ctx.fillRect(-16, -11, 22, 22);          // brush head
+  ctx.fillStyle = '#f6e05e';
+  for (let i = -9; i <= 9; i += 4) ctx.fillRect(-18, i, 5, 2.4);      // bristles
+  ctx.restore();
+}
+
+function drawSweepTrail() {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 15; ctx.lineCap = 'round';
+  ctx.beginPath();
+  let started = false;
+  for (const m of sweepMarks) {
+    if (!started) { ctx.moveTo(m.x, m.y); started = true; } else ctx.lineTo(m.x, m.y);
+  }
+  if (started) ctx.stroke();
+  ctx.strokeStyle = 'rgba(160,205,240,0.35)'; ctx.lineWidth = 6;
+  if (started) ctx.stroke();
+  ctx.restore();
+}
+
+function predictedPath() {
+  // dotted preview of the draw, curl included
+  let x = HACK.x, y = HACK.y;
+  const speed = 235 + Math.max(power, 0.46) * 345;
+  let vx = Math.cos(aimAngle) * speed, vy = Math.sin(aimAngle) * speed;
+  ctx.save(); ctx.fillStyle = 'rgba(26,54,93,0.55)';
+  for (let i = 0; i < 260; i++) {
+    const dt = 0.045, v = Math.hypot(vx, vy); if (v < 8) break;
+    const bend = curlDir * 30 * Math.max(0, 1 - v / 560);
+    vx += (-vy / v) * bend * dt; vy += (vx / v) * bend * dt;
+    const nv = Math.max(0, v - FRICTION * dt); vx *= nv / v; vy *= nv / v;
+    x += vx * dt; y += vy * dt;
+    if (i % 3 === 0) { ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill(); }
+    if (x > SHEET.x1 || y < SHEET.y0 || y > SHEET.y1) break;
+  }
+  ctx.strokeStyle = 'rgba(217,43,43,0.8)'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(x, y, STONE_R, 0, 7); ctx.stroke();
+  ctx.restore();
+}
+
+function panel(x, y, w, h, r) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r || 14);
+  ctx.fillStyle = 'rgba(9,20,38,0.88)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(127,179,224,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function text(str, x, y, size, col, align, weight) {
+  ctx.font = (weight || 700) + ' ' + size + 'px system-ui, "Segoe UI", sans-serif';
+  ctx.fillStyle = col || '#eef6fc'; ctx.textAlign = align || 'left';
+  ctx.fillText(str, x, y); ctx.textAlign = 'left';
+}
+
+function drawHUD() {
+  panel(34, 16, 1212, 108);
+  text('HOUSE CALL', 58, 58, 34, '#ffffff', 'left', 900);
+  text('C U R L I N G', 60, 88, 15, '#7fb3e0', 'left', 700);
+  // scoreboard: ends 1..4 + total
+  const sx = 518, sy = 30, cw = 52;
+  text('', sx, sy, 12);
+  for (let e = 0; e < ENDS; e++) text(String(e + 1), sx + e * cw + cw / 2, sy + 14, 14, '#9fc3e8', 'center');
+  text('TOT', sx + ENDS * cw + 34, sy + 14, 14, '#9fc3e8', 'center');
+  for (let t = 0; t < 2; t++) {
+    const y = sy + 44 + t * 34;
+    ctx.fillStyle = TEAMS[t].stone;
+    ctx.beginPath(); ctx.arc(sx - 58, y - 7, 10, 0, 7); ctx.fill();
+    text(TEAMS[t].name, sx - 40, y, 15, '#ffffff');
+    if (hammer === t) text('🔨', sx - 108, y, 17, '#ffd94d');
+    for (let e = 0; e < ENDS; e++) {
+      const v = endScores[e] ? endScores[e][t] : (e === end - 1 && state !== 'endScore' && state !== 'gameOver' ? '·' : '–');
+      text(String(v), sx + e * cw + cw / 2, y, 20, '#ffffff', 'center', 800);
+    }
+    text(String(score[t]), sx + ENDS * cw + 34, y, 26, TEAMS[t].light, 'center', 900);
+    // stones remaining as mini stones
+    for (let i = 0; i < STONES_PER_END; i++) {
+      const x = 1010 + i * 26;
+      ctx.globalAlpha = i < stonesLeft(t) ? 1 : 0.18;
+      ctx.fillStyle = TEAMS[t].stone;
+      ctx.beginPath(); ctx.arc(x, y - 7, 9, 0, 7); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      ctx.beginPath(); ctx.arc(x - 3, y - 10, 2.6, 0, 7); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+  text('END ' + Math.min(end, ENDS) + ' / ' + ENDS, 806, 44, 16, '#9fc3e8', 'left', 800);
+  text('HAMMER: ' + TEAMS[hammer].name, 1222, 44, 16, '#ffd94d', 'right', 800);
+}
+
+function drawBottom() {
+  panel(34, 652, 1212, 132);
+  if (state === 'aim' || state === 'charge') {
+    text('YOUR STONE', 58, 690, 20, '#ff7a6b', 'left', 900);
+    text('Mouse aim   ·   A/D curl: ' + (curlDir > 0 ? 'in-turn (bends down-ice)' : 'out-turn (bends up-ice)') +
+         '   ·   hold mouse or SPACE to charge, release to throw', 58, 716, 17, '#cfe4f3', 'left', 600);
+    // power meter with weight zones
+    const bx = 58, by = 740, bw = 760, bh = 24;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 8); ctx.fill();
+    const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    grad.addColorStop(0, '#38b2ac'); grad.addColorStop(0.46, '#48bb78');
+    grad.addColorStop(0.72, '#ecc94b'); grad.addColorStop(1, '#e53e3e');
+    ctx.fillStyle = grad;
+    if (power > 0.005) { ctx.beginPath(); ctx.roundRect(bx, by, bw * power, bh, 8); ctx.fill(); }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(bx + bw * 0.46 - 1.5, by - 5, 3, bh + 10);
+    text('GUARD', bx + bw * 0.30, by - 8, 12, '#9fc3e8', 'center');
+    text('DRAW', bx + bw * 0.46, by - 8, 12, '#ffffff', 'center', 900);
+    text('TAKEOUT', bx + bw * 0.80, by - 8, 12, '#9fc3e8', 'center');
+    text(Math.round(power * 100) + '%', bx + bw + 18, by + 19, 20, '#ffffff', 'left', 900);
+  } else if (state === 'sliding') {
+    const mine = active && active.team === 0;
+    text(mine ? (sweeping ? 'SWEEPING! Stone carries farther, curls less' : 'Stone away — hold mouse / S to SWEEP')
+              : 'Yellow stone sliding…', 58, 700, 22, mine ? '#ffd94d' : '#cfe4f3', 'left', 900);
+    text('Sweeping warms the ice: less friction, straighter line. Release to let it curl.', 58, 734, 17, '#9fc3e8', 'left', 600);
+  } else if (state === 'cpu') {
+    text('Yellow skip is reading the ice…', 58, 706, 22, '#ffd94d', 'left', 900);
+  } else {
+    text('Closest stone to the button scores — one point per stone inside the other team’s best.',
+         58, 706, 18, '#cfe4f3', 'left', 600);
+  }
+  if (message && msgTimer > 0) text(message, 1222, 690, 19, '#ffffff', 'right', 800);
+  text('P pause · M sound · R restart', 1222, 762, 14, '#7d9bbd', 'right', 600);
+}
+
+function drawOverlay() {
+  if (state === 'title') {
+    ctx.fillStyle = 'rgba(6,14,28,0.62)'; ctx.fillRect(0, 0, W, H);
+    panel(340, 196, 600, 408, 22);
+    text('HOUSE CALL', W / 2, 282, 58, '#ffffff', 'center', 900);
+    text('C U R L I N G', W / 2, 320, 22, '#7fb3e0', 'center', 800);
+    const lines = [
+      'You (red) vs the house skip (yellow). 4 ends, 6 stones each.',
+      'Closest stone to the button scores; hammer throws last.',
+      '',
+      'Aim: mouse or arrow keys      Curl: A / D (in-turn / out-turn)',
+      'Throw: hold mouse / SPACE to charge, release at your weight',
+      'Sweep: hold mouse / S while your stone slides',
+      '',
+      'Draw weight ≈ 46% on the meter. Hogged stones are removed.',
+    ];
+    lines.forEach((l, i) => text(l, W / 2, 350 + i * 24, 17, '#d7e9f7', 'center', 600));
+    ctx.fillStyle = '#d92b2b';
+    ctx.beginPath(); ctx.roundRect(W / 2 - 130, 538, 260, 54, 14); ctx.fill();
+    text('▶  PLAY  (Enter)', W / 2, 574, 24, '#ffffff', 'center', 900);
+  } else if (state === 'endScore') {
+    ctx.fillStyle = 'rgba(6,14,28,0.45)'; ctx.fillRect(0, 0, W, H);
+    panel(400, 268, 480, 250, 22);
+    text('END ' + end + ' COMPLETE', W / 2, 332, 34, '#ffffff', 'center', 900);
+    const r = lastEndResult;
+    text(r.winner < 0 ? 'Blank end — no score' : TEAMS[r.winner].name + ' take' + (r.winner === 0 ? '' : 's') + ' ' + r.pts,
+         W / 2, 380, 26, r.winner < 0 ? '#cfe4f3' : TEAMS[r.winner].light, 'center', 900);
+    text('Score  YOU ' + score[0] + ' — ' + score[1] + ' YELLOW', W / 2, 424, 24, '#ffffff', 'center', 800);
+    text(end >= ENDS ? 'Click / Enter for the final result' : 'Hammer next end: ' + TEAMS[hammer].name + '  ·  Click / Enter to continue',
+         W / 2, 466, 17, '#9fc3e8', 'center', 600);
+  } else if (state === 'gameOver') {
+    ctx.fillStyle = 'rgba(6,14,28,0.58)'; ctx.fillRect(0, 0, W, H);
+    panel(360, 232, 560, 330, 22);
+    const win = score[0] > score[1] ? 0 : score[1] > score[0] ? 1 : -1;
+    text(win === 0 ? '🏆 YOU WIN!' : win === 1 ? 'YELLOW WINS' : 'A DRAW', W / 2, 322, 52,
+         win === 0 ? '#ffd94d' : '#ffffff', 'center', 900);
+    text('Final score  YOU ' + score[0] + ' — ' + score[1] + ' YELLOW', W / 2, 380, 27, '#ffffff', 'center', 800);
+    text(endScores.map((e, i) => 'End ' + (i + 1) + ': ' + e[0] + '–' + e[1]).join('    '),
+         W / 2, 428, 18, '#9fc3e8', 'center', 600);
+    ctx.fillStyle = '#d92b2b';
+    ctx.beginPath(); ctx.roundRect(W / 2 - 150, 462, 300, 54, 14); ctx.fill();
+    text('↻  PLAY AGAIN  (R)', W / 2, 498, 23, '#ffffff', 'center', 900);
+  }
+  if (paused) {
+    ctx.fillStyle = 'rgba(6,14,28,0.55)'; ctx.fillRect(0, 0, W, H);
+    text('PAUSED — P to resume', W / 2, H / 2, 40, '#ffffff', 'center', 900);
+  }
+}
+
+function render() {
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  ctx.drawImage(ice, 0, 0);
+  drawSweepTrail();
+  if ((state === 'aim' || state === 'charge')) {
+    predictedPath();
+    drawStone({ x: HACK.x, y: HACK.y, team: 0, spin: curlDir, moving: false });
+  }
+  for (const s of liveStones()) drawStone(s);
+  drawBrush();
+  drawHUD();
+  drawBottom();
+  drawOverlay();
+}
+
+/* ---- input ---- */
+function toLogical(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+cv.addEventListener('pointermove', e => {
+  mouse = Object.assign(mouse, toLogical(e));
+  if (state === 'aim' || state === 'charge') {
+    aimAngle = Math.max(-0.32, Math.min(0.32, Math.atan2(mouse.y - HACK.y, Math.max(60, mouse.x - HACK.x))));
+  }
+});
+cv.addEventListener('pointerdown', e => {
+  mouse.down = true;
+  if (state === 'title') { resetMatch(); return; }
+  if (state === 'endScore') { nextAfterEnd(); return; }
+  if (state === 'gameOver') { resetMatch(); return; }
+  if (state === 'aim') { state = 'charge'; power = 0; powerDir = 1; }
+  if (state === 'sliding' && active && active.team === 0) sweeping = true;
+});
+window.addEventListener('pointerup', () => {
+  mouse.down = false;
+  if (state === 'charge') playerThrow();
+  sweeping = false;
+});
+const keys = {};
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  keys[e.code] = true;
+  if (e.code === 'KeyP') paused = !paused;
+  if (e.code === 'KeyM') muted = !muted;
+  if (e.code === 'KeyR' && state !== 'title') resetMatch();
+  if (e.code === 'Enter' || e.code === 'Space') {
+    if (state === 'title' || state === 'gameOver') { resetMatch(); e.preventDefault(); return; }
+    if (state === 'endScore') { nextAfterEnd(); e.preventDefault(); return; }
+  }
+  if (state === 'aim' || state === 'charge') {
+    if (e.code === 'KeyA' || e.code === 'ArrowLeft') curlDir = -1;
+    if (e.code === 'KeyD' || e.code === 'ArrowRight') curlDir = 1;
+    if (e.code === 'Space' && state === 'aim') { state = 'charge'; power = 0; powerDir = 1; e.preventDefault(); }
+  }
+  if (e.code === 'KeyS' && state === 'sliding' && active && active.team === 0) sweeping = true;
+});
+window.addEventListener('keyup', e => {
+  keys[e.code] = false;
+  if (e.code === 'Space' && state === 'charge') playerThrow();
+  if (e.code === 'KeyS' && !mouse.down) sweeping = false;
+});
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  cv.width = Math.round(W * scale * dpr); cv.height = Math.round(H * scale * dpr);
+  cv.style.width = (W * scale) + 'px'; cv.style.height = (H * scale) + 'px';
+  cv.style.left = ((window.innerWidth - W * scale) / 2) + 'px';
+  cv.style.top = ((window.innerHeight - H * scale) / 2) + 'px';
+  cv.style.position = 'fixed';
+}
+window.addEventListener('resize', resize); resize();
+
+/* ---- main loop ---- */
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (paused || demo) { render(); return; }
+  if (msgTimer > 0) msgTimer -= dt;
+  if (state === 'aim' || state === 'charge') {
+    if (keys.ArrowUp || keys.KeyW) aimAngle = Math.max(-0.32, aimAngle - dt * 0.35);
+    if (keys.ArrowDown) aimAngle = Math.min(0.32, aimAngle + dt * 0.35);
+  }
+  if (state === 'charge') {
+    power += powerDir * dt * 0.85;
+    if (power >= 1) { power = 1; powerDir = -1; }
+    if (power <= 0) { power = 0; powerDir = 1; }
+  }
+  if (state === 'cpu') { cpuTimer -= dt; if (cpuTimer <= 0) cpuThrow(); }
+  if (state === 'sliding') { stepPhysics(dt / 2); stepPhysics(dt / 2); }
+  render();
+}
+requestAnimationFrame(frame);
+
+/* ---- screenshot staging: ?shot=play|aim|title|score (deterministic, frozen) ---- */
+(function stageShot() {
+  const q = new URLSearchParams(location.search).get('shot');
+  if (!q) return;
+  demo = q;
+  const put = (x, y, team, spin) => stones.push({ x, y, vx: 0, vy: 0, team, spin: spin || 1, moving: false, gone: false, hitSomething: true, crossedHog: true });
+  if (q === 'play') {
+    end = 3; hammer = 0; score = [4, 3]; endScores = [[2, 0], [2, 3]];
+    thrown = [4, 4]; turn = 0; state = 'sliding';
+    put(HOUSE.x - 18, CY - 26, 0); put(HOUSE.x + 52, CY + 38, 1);
+    put(HOUSE.x - 96, CY + 64, 1); put(HOUSE.x + 8, CY + 92, 0);
+    put(880, CY - 118, 1); put(952, CY - 138, 0);
+    // your stone sliding in, brush down, swept trail behind it
+    const s = { x: 742, y: CY + 34, vx: 210, vy: -14, team: 0, spin: 1, moving: true, gone: false, hitSomething: false, crossedHog: false };
+    stones.push(s); active = s; sweeping = true; brushPhase = 1.2;
+    for (let i = 0; i <= 26; i++) {
+      const t = i / 26;
+      sweepMarks.push({ x: 430 + t * 345, y: CY + 66 - t * 32 + Math.sin(t * 9) * 4, a: -0.09 });
+    }
+    banner('End 3 — your draw is coming in hot', 99);
+  } else if (q === 'aim') {
+    end = 2; hammer = 1; score = [2, 0]; endScores = [[2, 0]];
+    thrown = [2, 3]; turn = 0; state = 'charge'; power = 0.46; curlDir = 1; aimAngle = -0.022;
+    put(HOUSE.x - 30, CY + 20, 1); put(HOUSE.x + 64, CY - 48, 0); put(905, CY - 105, 1);
+    banner('Draw weight — release to throw', 99);
+  } else if (q === 'score') {
+    end = 3; hammer = 1; score = [6, 3]; endScores = [[2, 0], [2, 3], [2, 0]];
+    thrown = [6, 6]; state = 'endScore'; lastEndResult = { winner: 0, pts: 2 };
+    put(HOUSE.x - 16, CY - 14, 0); put(HOUSE.x + 34, CY + 30, 0);
+    put(HOUSE.x + 88, CY - 60, 1); put(HOUSE.x - 110, CY + 70, 1);
+    banner('End 3 complete', 99);
+  } else { // title
+    end = 1; hammer = 0; state = 'title';
+    put(HOUSE.x - 24, CY - 30, 0); put(HOUSE.x + 58, CY + 44, 1); put(HOUSE.x - 92, CY + 58, 1);
+  }
+  render();
+})();
+</script>
+</body>
+</html>
